@@ -1,0 +1,29 @@
+name: Nightbrain Post-Market Sentiment
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Runs once daily Mon-Fri at 4:00 PM IST (10:30 UTC)
+    - cron: '30 10 * * 1-5'
+
+jobs:
+  analyze:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run Nightbrain
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python nightbrain.py

@@ -9,7 +9,8 @@ on:
 jobs:
   scan:
     runs-on: ubuntu-latest
-
+    env:
+      IST_DATE: ""
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
