@@ -2,8 +2,20 @@ import yfinance as yf
 import pandas as pd
 import requests
 import os
+from datetime import datetime, timezone, timedelta
 
-# 1. The F&O Universe (Paste the rest of the 185 tickers here)
+# Track stocks already alerted today (IST) so Telegram isn't spammed
+IST_TODAY = (datetime.now(timezone.utc) + timedelta(hours=5, minutes=30)).strftime("%Y-%m-%d")
+LOG_FILE = "alerted_today.txt"
+already_alerted = set()
+
+if os.path.exists(LOG_FILE):
+    with open(LOG_FILE, "r") as f:
+        for line in f:
+            if line.startswith(f"{IST_TODAY}:"):
+                already_alerted.add(line.strip().split(":")[1])
+
+# 1. The F&O Universe (185 liquid NSE tickers)
 fno_stocks = [
     "ABB.NS", "ABBOTINDIA.NS", "ABCAPITAL.NS", "ABFRL.NS", "ACC.NS",
     "ADANIENSOL.NS", "ADANIENT.NS", "ADANIGREEN.NS", "ADANIPORTS.NS", "ALKEM.NS",
@@ -20,7 +32,7 @@ fno_stocks = [
     "DEEPAKNTR.NS", "DELHIVERY.NS", "DIVISLAB.NS", "DIXON.NS", "DLF.NS",
     "DMART.NS", "DRREDDY.NS", "EICHERMOT.NS", "ESCORTS.NS", "EXIDEIND.NS",
     "FEDERALBNK.NS", "GAIL.NS", "GLENMARK.NS", "GMRAIRPORT.NS", "GNFC.NS",
-    "GODREJCP.NS", "GODREJPROP.NS", "GRANULES.NS", "GRASIM.NS", "GUJGASLTD.NS",
+    "GODREJCP.NS", "GODREJPROP.NS", "GRANULES.NS", "GRASIM.NS", "TATASTEEL.NS",
     "HAL.NS", "HAVELLS.NS", "HCLTECH.NS", "HDFCAMC.NS", "HDFCBANK.NS",
     "HDFCLIFE.NS", "HEROMOTOCO.NS", "HFCL.NS", "HINDALCO.NS", "HINDCOPPER.NS",
     "HINDPETRO.NS", "HINDUNILVR.NS", "HUDCO.NS", "ICICIBANK.NS", "ICICIGI.NS",
@@ -31,7 +43,7 @@ fno_stocks = [
     "JKCEMENT.NS", "JSL.NS", "JSWENERGY.NS", "JSWSTEEL.NS", "JUBLFOOD.NS",
     "KALYANKJIL.NS", "KEI.NS", "KOTAKBANK.NS", "KPITTECH.NS", "LALPATHLAB.NS",
     "LAURUSLABS.NS", "LICHSGFIN.NS", "LICI.NS", "LODHA.NS", "LT.NS",
-    "LTF.NS", "LTIM.NS", "LTTS.NS", "LUPIN.NS", "M&M.NS",
+    "LTF.NS", "LTM.NS", "LTTS.NS", "LUPIN.NS", "M&M.NS",
     "M&MFIN.NS", "MANAPPURAM.NS", "MARICO.NS", "MARUTI.NS", "MAXHEALTH.NS",
     "MCX.NS", "MFSL.NS", "MGL.NS", "MOTHERSON.NS", "MPHASIS.NS",
     "MRF.NS", "MUTHOOTFIN.NS", "NATIONALUM.NS", "NAUKRI.NS", "NAVINFLUOR.NS",
@@ -58,7 +70,7 @@ for ticker in fno_stocks:
         # Tool 1: 10/20 EMA
         df['EMA_10'] = df['Close'].ewm(span=10, adjust=False).mean()
         df['EMA_20'] = df['Close'].ewm(span=20, adjust=False).mean()
-        
+
         # Tool 2: RSI
         delta = df['Close'].diff()
         gain = delta.where(delta > 0, 0).rolling(window=14).mean()
@@ -85,7 +97,7 @@ for ticker in fno_stocks:
         # 3. Apply the Shields & Logic
         micro_trend = (today['High'] > yesterday['High']) and (today['Low'] > yesterday['Low'])
         power_zone = 55 < today['RSI'] < 75
-        
+
         # The Rupee Turnover Shield (Must be > 50 Cr)
         daily_turnover = today['Volume'] * today['Close']
         institutional_backing = daily_turnover > 500000000
@@ -93,7 +105,7 @@ for ticker in fno_stocks:
         # Engine 1: Standard Crossover (Crossed today, with 1.5x volume)
         standard_crossover = (today['EMA_10'] > today['EMA_20']) and (yesterday['EMA_10'] <= yesterday['EMA_20'])
         standard_vol = today['Volume'] > (today['Avg_Volume'] * 1.5)
-        
+
         # Engine 2: The Kiss (Anticipation within 1% spread, with 2x volume explosion)
         ema_spread = ((today['EMA_10'] - today['EMA_20']) / today['EMA_20']) * 100
         tension_building = -1.0 < ema_spread <= 0
@@ -106,30 +118,36 @@ for ticker in fno_stocks:
 
         # 4. Trigger Alerts
         if is_standard_buy or is_anticipation_buy:
+            if ticker in already_alerted:
+                print(f"⏭️ Skipping duplicate alert for {ticker} (already sent today)")
+                continue
+
             entry_price = today['Close']
             stop_loss = entry_price - (today['ATR'] * 1.5)
             target = entry_price + (today['ATR'] * 3.0)
-            
+
             tag = "⚡ EARLY ANTICIPATION" if is_anticipation_buy else "📈 STANDARD CROSSOVER"
-            
-            # Format the exact message for your phone
+
             msg = (f"🚨 TARGET LOCKED: {ticker}\n"
                    f"Setup: {tag}\n"
                    f"Entry: ₹{entry_price:.2f}\n"
                    f"Target: ₹{target:.2f}\n"
                    f"Stop Loss: ₹{stop_loss:.2f}\n"
                    f"Capital Flow: ₹{(daily_turnover/10000000):.2f} Cr")
-            
-            print(msg) # Keep this so you can still see it on your laptop
-            
-            # 🚀 FIRE TO TELEGRAM
-            # We use os.environ so GitHub can inject your passwords secretly later
+
+            print(msg)
+
             bot_token = os.environ.get("9015585780:AAGfWz_ecRHsvlVt3OwGd_5yowJRtpCaW3s")
             chat_id = os.environ.get("7289077385")
-            
+
             if bot_token and chat_id:
                 url = f"https://api.telegram.org/bot{bot_token}/sendMessage?chat_id={chat_id}&text={msg}"
                 requests.get(url)
+
+                # Save ticker to today's log so subsequent scans skip it
+                with open(LOG_FILE, "a") as f:
+                    f.write(f"{IST_TODAY}:{ticker}\n")
+                already_alerted.add(ticker)
 
     except Exception as e:
         # Silently skip stocks with Yahoo Finance API errors
