@@ -10,7 +10,7 @@ ticker = raw_ticker.strip().upper()
 if not ticker.endswith(".NS") and not ticker.endswith(".BO"):
     ticker += ".NS"
 
-df = yf.Ticker(ticker).history(period="60d", interval="15min")
+df = yf.Ticker(ticker).history(period="60d", interval="15m")
 if df.empty or len(df) < 30:
     print(f"❌ Could not fetch enough data for {ticker}")
     sys.exit(1)
