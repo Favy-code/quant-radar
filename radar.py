@@ -62,7 +62,7 @@ print(f"Scanning {len(fno_stocks)} highly liquid F&O stocks for Fast-Twitch setu
 for ticker in fno_stocks:
     try:
         # Fetch recent data to calculate live metrics
-        df = yf.Ticker(ticker).history(period="60d", interval="15m")
+        df = yf.Ticker(ticker).history(period="59d", interval="15m")
         if df.empty or len(df) < 30:
             continue
 
