@@ -1,10 +1,9 @@
 name: Quant Radar Scanner
 
 on:
-  workflow_dispatch:
   schedule:
-    # Runs every 10 minutes during live NSE hours (Mon-Fri, 9:30 AM - 3:29 PM IST)
-    - cron: '*/10 3-9 * * 1-5'
+    - cron: '7,22,37,52 3-9 * * 1-5'
+  workflow_dispatch:
 
 jobs:
   scan:
