@@ -4,6 +4,10 @@ import requests
 import os
 from datetime import datetime, timezone, timedelta
 
+# Telegram credentials from GitHub Secrets / Environment Variables
+bot_token = os.environ.get("TELEGRAM_BOT_TOKEN")
+chat_id = os.environ.get("TELEGRAM_CHAT_ID")
+
 # Track stocks already alerted today (IST) so Telegram isn't spammed
 IST_TODAY = (datetime.now(timezone.utc) + timedelta(hours=5, minutes=30)).strftime("%Y-%m-%d")
 LOG_FILE = "alerted_today.txt"
@@ -59,6 +63,9 @@ fno_stocks = [
 print("📡 RADAR SCANNER BOOTING UP...")
 print(f"Scanning {len(fno_stocks)} highly liquid F&O stocks for Fast-Twitch setups...\n")
 
+# Collect near-miss stocks for the Top 8 Heads-Up summary
+watchlist = []
+
 for ticker in fno_stocks:
     try:
         # Fetch recent data to calculate live metrics
@@ -89,18 +96,23 @@ for ticker in fno_stocks:
         # Volume averages
         df['Avg_Volume'] = df['Volume'].rolling(window=10).mean()
         df = df.dropna()
+        if len(df) < 2:
+            continue
 
-        # Isolate the live market data (today and yesterday)
+        # Isolate the live market data (current candle and previous candle)
         today = df.iloc[-1]
         yesterday = df.iloc[-2]
 
-        # 3. Apply the Shields & Logic
+        # 3. Apply the Shields & Logic (Unchanged)
         micro_trend = (today['High'] > yesterday['High']) and (today['Low'] > yesterday['Low'])
         power_zone = 55 < today['RSI'] < 75
 
         # The Rupee Turnover Shield (Must be > 50 Cr)
         daily_turnover = today['Volume'] * today['Close']
         institutional_backing = daily_turnover > 500000000
+
+        # Volume ratio (safe against zero volume)
+        vol_ratio = (today['Volume'] / today['Avg_Volume']) if today['Avg_Volume'] > 0 else 0
 
         # Engine 1: Standard Crossover (Crossed today, with 1.5x volume)
         standard_crossover = (today['EMA_10'] > today['EMA_20']) and (yesterday['EMA_10'] <= yesterday['EMA_20'])
@@ -137,20 +149,66 @@ for ticker in fno_stocks:
 
             print(msg)
 
-            bot_token = os.environ.get("9015585780:AAGfWz_ecRHsvlVt3OwGd_5yowJRtpCaW3s")
-            chat_id = os.environ.get("7289077385")
-
             if bot_token and chat_id:
-                url = f"https://api.telegram.org/bot{bot_token}/sendMessage?chat_id={chat_id}&text={msg}"
-                requests.get(url)
+                requests.post(
+                    f"https://api.telegram.org/bot{bot_token}/sendMessage",
+                    json={"chat_id": chat_id, "text": msg}
+                )
 
                 # Save ticker to today's log so subsequent scans skip it
                 with open(LOG_FILE, "a") as f:
                     f.write(f"{IST_TODAY}:{ticker}\n")
                 already_alerted.add(ticker)
 
-    except Exception as e:
+        else:
+            # 5. Track Near-Miss ("Coiling") Candidates for Top 8 Heads-Up
+            prev_spread = ((yesterday['EMA_10'] - yesterday['EMA_20']) / yesterday['EMA_20']) * 100
+            ema_rising = ema_spread > prev_spread
+
+            if (-1.0 <= ema_spread <= 0.5) and ema_rising and (45 <= today['RSI'] <= 75):
+                score = sum([
+                    -0.5 <= ema_spread <= 0.2,      # Tight EMA spread
+                    50 <= today['RSI'] <= 75,       # RSI warming up
+                    vol_ratio >= 1.0,               # Volume waking up
+                    micro_trend                     # Higher High & Low
+                ])
+                watchlist.append({
+                    "ticker": ticker.replace(".NS", ""),
+                    "price": today['Close'],
+                    "spread": ema_spread,
+                    "rsi": today['RSI'],
+                    "vol": vol_ratio,
+                    "score": score,
+                    "micro": micro_trend
+                })
+
+    except Exception:
         # Silently skip stocks with Yahoo Finance API errors
         pass
 
-print("🏁 SCAN COMPLETE.")
+# 6. Send Silent Top 8 Heads-Up Summary to Telegram
+if watchlist:
+    top_stocks = sorted(watchlist, key=lambda x: (-x['score'], abs(x['spread'])))[:8]
+    lines = ["👀 TOP CLOSEST TO SIGNAL (Heads-Up)\n"]
+    for i, s in enumerate(top_stocks, 1):
+        mt = "HH/HL" if s['micro'] else "Flat"
+        lines.append(
+            f"{i}. {s['ticker']} (₹{s['price']:.1f}) | {s['score']}/4\n"
+            f"   EMA: {s['spread']:+.2f}% | RSI: {s['rsi']:.1f} | Vol: {s['vol']:.2f}x | {mt}"
+        )
+    summary = "\n".join(lines)
+else:
+    summary = "😴 Radar Scan Done: 0 stocks coiling right now."
+
+print("\n" + summary)
+if bot_token and chat_id:
+    requests.post(
+        f"https://api.telegram.org/bot{bot_token}/sendMessage",
+        json={
+            "chat_id": chat_id,
+            "text": summary,
+            "disable_notification": True
+        }
+    )
+
+print("\n🏁 SCAN COMPLETE.")
