@@ -103,6 +103,10 @@ for ticker in fno_stocks:
         today = df.iloc[-2]
         yesterday = df.iloc[-3]
 
+        # Skip low-priced stocks (high tick slippage)
+        if today['Close'] < 100:
+            continue
+
         # 3. Apply the Shields & Logic (Unchanged)
         micro_trend = (today['High'] > yesterday['High']) and (today['Low'] > yesterday['Low'])
         power_zone = 55 < today['RSI'] < 75
@@ -132,8 +136,9 @@ for ticker in fno_stocks:
                 continue
 
             entry_price = today['Close']
-            stop_loss = entry_price - (today['ATR'] * 1.5)
-            target = entry_price + (today['ATR'] * 3.0)
+            risk = max(today['ATR'] * 1.5, entry_price * 0.005)  # At least 0.5% buffer
+            stop_loss = entry_price - risk
+            target = entry_price + (risk * 2.0)
 
             tag = "⚡ EARLY ANTICIPATION" if is_anticipation_buy else "📈 STANDARD CROSSOVER"
 
