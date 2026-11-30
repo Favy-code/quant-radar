@@ -158,9 +158,10 @@ for ticker in fno_stocks:
                 already_alerted.add(ticker)
 
         else:
-            # 5. Track Near-Miss ("Coiling") Candidates for Top 8 Heads-Up
+            # 5. Track Near-Miss ("Coiling") Candidates
             prev_spread = ((yesterday['EMA_10'] - yesterday['EMA_20']) / yesterday['EMA_20']) * 100
             ema_rising = ema_spread > prev_spread
+            vol_ratio = today['Volume'] / today['Avg_Volume'] if today['Avg_Volume'] > 0 else 0
 
             if (-1.0 <= ema_spread <= 0.5) and ema_rising and (45 <= today['RSI'] <= 75):
                 score = sum([
