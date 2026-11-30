@@ -89,10 +89,12 @@ for ticker in fno_stocks:
         # Volume averages
         df['Avg_Volume'] = df['Volume'].rolling(window=10).mean()
         df = df.dropna()
+        if len(df) < 3:
+            continue
 
         # Isolate the live market data (today and yesterday)
-        today = df.iloc[-1]
-        yesterday = df.iloc[-2]
+        today = df.iloc[-2]
+        yesterday = df.iloc[-3]
 
         # 3. Apply the Shields & Logic
         micro_trend = (today['High'] > yesterday['High']) and (today['Low'] > yesterday['Low'])
@@ -100,7 +102,7 @@ for ticker in fno_stocks:
 
         # The Rupee Turnover Shield (Must be > 50 Cr)
         daily_turnover = today['Volume'] * today['Close']
-        institutional_backing = daily_turnover > 500000000
+        institutional_backing = daily_turnover > 25_000_000
 
         # Engine 1: Standard Crossover (Crossed today, with 1.5x volume)
         standard_crossover = (today['EMA_10'] > today['EMA_20']) and (yesterday['EMA_10'] <= yesterday['EMA_20'])
