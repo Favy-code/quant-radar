@@ -18,11 +18,14 @@ chat_id = os.environ.get("TELEGRAM_CHAT_ID")
 
 ALERT_LOG_FILE = Path("alerted_today.txt")
 TRADES_CSV_FILE = Path("trades_log.csv")
+WATCHLIST_MSG_FILE = Path("watchlist_msg_id.txt")
+
 CSV_FIELDS = [
     "timestamp_ist", "bar_ts", "ticker", "setup", "entry",
     "target", "stop_loss", "turnover_cr", "rsi", "vol_ratio"
 ]
 
+# F&O Universe (185 liquid NSE tickers)
 fno_stocks = [
     "ABB.NS", "ABBOTINDIA.NS", "ABCAPITAL.NS", "ABFRL.NS", "ACC.NS",
     "ADANIENSOL.NS", "ADANIENT.NS", "ADANIGREEN.NS", "ADANIPORTS.NS", "ALKEM.NS",
@@ -69,7 +72,11 @@ def send_telegram(text: str, silent: bool = False):
         try:
             requests.post(
                 f"https://api.telegram.org/bot{bot_token}/sendMessage",
-                json={"chat_id": chat_id, "text": text, "disable_notification": silent},
+                json={
+                    "chat_id": chat_id,
+                    "text": text,
+                    "disable_notification": silent,
+                },
                 timeout=10,
             )
         except Exception as exc:
@@ -94,6 +101,50 @@ def load_already_alerted(today_str: str) -> set:
                 if len(parts) == 2 and parts[0] == today_str:
                     alerted.add(parts[1])
     return alerted
+
+
+def update_live_watchlist(summary_text: str, today_str: str):
+    """Creates one heads-up message per day and edits it in place on subsequent scans."""
+    if not (bot_token and chat_id):
+        return
+
+    saved_msg_id = None
+    if WATCHLIST_MSG_FILE.exists():
+        parts = WATCHLIST_MSG_FILE.read_text(encoding="utf-8").strip().split(":", 1)
+        if len(parts) == 2 and parts[0] == today_str:
+            saved_msg_id = int(parts[1])
+
+    if saved_msg_id:
+        try:
+            resp = requests.post(
+                f"https://api.telegram.org/bot{bot_token}/editMessageText",
+                json={
+                    "chat_id": chat_id,
+                    "message_id": saved_msg_id,
+                    "text": summary_text,
+                },
+                timeout=10,
+            ).json()
+            if resp.get("ok") or "message is not modified" in resp.get("description", ""):
+                return
+        except Exception as exc:
+            print(f"[WARN] Watchlist edit failed: {exc}")
+
+    try:
+        resp = requests.post(
+            f"https://api.telegram.org/bot{bot_token}/sendMessage",
+            json={
+                "chat_id": chat_id,
+                "text": summary_text,
+                "disable_notification": True,
+            },
+            timeout=10,
+        ).json()
+        if resp.get("ok"):
+            new_id = resp["result"]["message_id"]
+            WATCHLIST_MSG_FILE.write_text(f"{today_str}:{new_id}", encoding="utf-8")
+    except Exception as exc:
+        print(f"[WARN] Watchlist send failed: {exc}")
 
 
 def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
@@ -146,7 +197,7 @@ def run_scan_cycle(now_ist: datetime, already_alerted: set, send_heads_up: bool 
             today = df.iloc[-2]
             yesterday = df.iloc[-3]
 
-            # Ensure the closed bar actually belongs to today's IST session
+            # Ensure the closed bar belongs to today's IST session
             bar_dt = today.name
             if hasattr(bar_dt, "tzinfo") and bar_dt.tzinfo is not None:
                 bar_ist_str = bar_dt.tz_convert(IST).strftime("%Y-%m-%d")
@@ -239,54 +290,9 @@ def run_scan_cycle(now_ist: datetime, already_alerted: set, send_heads_up: bool 
     if send_heads_up:
         if watchlist:
             top_stocks = sorted(watchlist, key=lambda x: (-x["score"], abs(x["spread"])))[:8]
-            lines = ["👀 TOP CLOSEST TO SIGNAL (Heads-Up)\n"]
+            lines = [f"👀 TOP CLOSEST TO SIGNAL ({now_ist.strftime('%H:%M IST')})\n"]
             for i, s in enumerate(top_stocks, 1):
                 mt = "HH/HL" if s["micro"] else "Flat"
                 lines.append(
                     f"{i}. {s['ticker']} (₹{s['price']:.1f}) | {s['score']}/4\n"
-                    f"   EMA: {s['spread']:+.2f}% | RSI: {s['rsi']:.1f} | Vol: {s['vol']:.2f}x | {mt}"
-                )
-            summary = "\n".join(lines)
-        else:
-            summary = "😴 Radar Scan Done: 0 stocks coiling right now."
-
-        print("\n" + summary)
-        send_telegram(summary, silent=True)
-
-
-def run_loop(max_minutes: int = 185):
-    """
-    Runs every 1 minute for up to `max_minutes` (stays safely under GitHub Actions' 6h limit),
-    evaluating entry signals once per newly closed 5-minute bar after 09:30 IST.
-    """
-    deadline = time.monotonic() + max_minutes * 60
-    last_evaluated_bar_minute = None
-
-    while time.monotonic() < deadline:
-        tick_start = time.monotonic()
-        now_ist = datetime.now(IST)
-        today_str = now_ist.strftime("%Y-%m-%d")
-        already_alerted = load_already_alerted(today_str)
-
-        is_weekday = now_ist.weekday() < 5
-        in_session = NO_TRADE_START <= now_ist.time() <= MARKET_CLOSE
-        past_no_trade = now_ist.time() >= NO_TRADE_END
-
-        # Decisive 5-minute candle-close buy check (fires once per 5m mark after 09:30)
-        bar_key = f"{today_str} {now_ist.hour:02d}:{now_ist.minute:02d}"
-        if is_weekday and in_session and past_no_trade and (now_ist.minute % 5 == 0):
-            if bar_key != last_evaluated_bar_minute:
-                last_evaluated_bar_minute = bar_key
-                run_scan_cycle(now_ist, already_alerted, send_heads_up=True)
-
-        if now_ist.time() > MARKET_CLOSE:
-            break
-
-        elapsed = time.monotonic() - tick_start
-        time.sleep(max(1.0, 60.0 - elapsed))
-
-    print("🏁 SCAN LOOP COMPLETE.")
-
-
-if __name__ == "__main__":
-    run_loop(max_minutes=185)
+                    f"   EMA: {s['spread']:+.2f}% | RSI: {s['rsi']:.1f} | Vol: {
