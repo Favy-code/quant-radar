@@ -287,12 +287,19 @@ def run_scan_cycle(now_ist: datetime, already_alerted: set, send_heads_up: bool 
         except Exception:
             continue
 
-    if send_heads_up:
-        if watchlist:
-            top_stocks = sorted(watchlist, key=lambda x: (-x["score"], abs(x["spread"])))[:8]
-            lines = [f"👀 TOP CLOSEST TO SIGNAL ({now_ist.strftime('%H:%M IST')})\n"]
-            for i, s in enumerate(top_stocks, 1):
-                mt = "HH/HL" if s["micro"] else "Flat"
-                lines.append(
+        if send_heads_up:
+                 if watchlist:
+                  top_stocks = sorted(watchlist, key=lambda x: (-x["score"], abs(x["spread"])))[:8]
+                 lines = [f"👀 TOP CLOSEST TO SIGNAL ({now_ist.strftime('%H:%M IST')})\n"]
+                 for i, s in enumerate(top_stocks, 1):
+                  mt = "HH/HL" if s["micro"] else "Flat"
+                 lines.append(
                     f"{i}. {s['ticker']} (₹{s['price']:.1f}) | {s['score']}/4\n"
-                    f"   EMA: {s['spread']:+.2f}% | RSI: {s['rsi']:.1f} | Vol: {
+                    f"   EMA: {s['spread']:+.2f}% | RSI: {s['rsi']:.1f} | Vol: {s['vol']:.2f}x | {mt}"
+                )
+                 summary = "\n".join(lines)
+        else:
+            summary = f"😴 Radar Scan ({now_ist.strftime('%H:%M IST')}): 0 stocks coiling right now."
+
+        print("\n" + summary)
+        update_live_watchlist(summary, today_str)
