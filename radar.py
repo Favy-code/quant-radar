@@ -1,25 +1,28 @@
-import yfinance as yf
+import csv
+import os
+import time
+from datetime import datetime, time as dt_time
+from pathlib import Path
+from zoneinfo import ZoneInfo
 import pandas as pd
 import requests
-import os
-from datetime import datetime, timezone, timedelta
+import yfinance as yf
 
-# Telegram credentials from GitHub Secrets / Environment Variables
+IST = ZoneInfo("Asia/Kolkata")
+NO_TRADE_START = dt_time(9, 15)
+NO_TRADE_END = dt_time(9, 30)
+MARKET_CLOSE = dt_time(15, 30)
+
 bot_token = os.environ.get("TELEGRAM_BOT_TOKEN")
 chat_id = os.environ.get("TELEGRAM_CHAT_ID")
 
-# Track stocks already alerted today (IST) so Telegram isn't spammed
-IST_TODAY = (datetime.now(timezone.utc) + timedelta(hours=5, minutes=30)).strftime("%Y-%m-%d")
-LOG_FILE = "alerted_today.txt"
-already_alerted = set()
+ALERT_LOG_FILE = Path("alerted_today.txt")
+TRADES_CSV_FILE = Path("trades_log.csv")
+CSV_FIELDS = [
+    "timestamp_ist", "bar_ts", "ticker", "setup", "entry",
+    "target", "stop_loss", "turnover_cr", "rsi", "vol_ratio"
+]
 
-if os.path.exists(LOG_FILE):
-    with open(LOG_FILE, "r") as f:
-        for line in f:
-            if line.startswith(f"{IST_TODAY}:"):
-                already_alerted.add(line.strip().split(":")[1])
-
-# 1. The F&O Universe (185 liquid NSE tickers)
 fno_stocks = [
     "ABB.NS", "ABBOTINDIA.NS", "ABCAPITAL.NS", "ABFRL.NS", "ACC.NS",
     "ADANIENSOL.NS", "ADANIENT.NS", "ADANIGREEN.NS", "ADANIPORTS.NS", "ALKEM.NS",
@@ -60,158 +63,230 @@ fno_stocks = [
     "SBIN.NS", "SHREECEM.NS", "SHRIRAMFIN.NS", "SIEMENS.NS", "SJVN.NS"
 ]
 
-print("📡 RADAR SCANNER BOOTING UP...")
-print(f"Scanning {len(fno_stocks)} highly liquid F&O stocks for Fast-Twitch setups...\n")
 
-# Collect near-miss stocks for the Top 8 Heads-Up summary
-watchlist = []
+def send_telegram(text: str, silent: bool = False):
+    if bot_token and chat_id:
+        try:
+            requests.post(
+                f"https://api.telegram.org/bot{bot_token}/sendMessage",
+                json={"chat_id": chat_id, "text": text, "disable_notification": silent},
+                timeout=10,
+            )
+        except Exception as exc:
+            print(f"[WARN] Telegram send failed: {exc}")
 
-for ticker in fno_stocks:
-    try:
-        # Fetch recent data to calculate live metrics
-        df = yf.Ticker(ticker).history(period="59d", interval="15m")
-        if df.empty or len(df) < 30:
-            continue
 
-        # 2. Build the 3 Statistical Tools
-        # Tool 1: 10/20 EMA
-        df['EMA_10'] = df['Close'].ewm(span=10, adjust=False).mean()
-        df['EMA_20'] = df['Close'].ewm(span=20, adjust=False).mean()
+def append_csv(row: dict):
+    file_exists = TRADES_CSV_FILE.exists()
+    with open(TRADES_CSV_FILE, "a", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=CSV_FIELDS)
+        if not file_exists:
+            writer.writeheader()
+        writer.writerow(row)
 
-        # Tool 2: RSI
-        delta = df['Close'].diff()
-        gain = delta.where(delta > 0, 0).rolling(window=14).mean()
-        loss = (-delta.where(delta < 0, 0)).rolling(window=14).mean()
-        rs = gain / loss
-        df['RSI'] = 100 - (100 / (1 + rs))
 
-        # Tool 3: ATR
-        tr = pd.DataFrame({
-            'hl': df['High'] - df['Low'],
-            'hc': (df['High'] - df['Close'].shift()).abs(),
-            'lc': (df['Low'] - df['Close'].shift()).abs()
-        }).max(axis=1)
-        df['ATR'] = tr.rolling(window=14).mean()
+def load_already_alerted(today_str: str) -> set:
+    alerted = set()
+    if ALERT_LOG_FILE.exists():
+        with open(ALERT_LOG_FILE, "r", encoding="utf-8") as f:
+            for line in f:
+                parts = line.strip().split(":", 1)
+                if len(parts) == 2 and parts[0] == today_str:
+                    alerted.add(parts[1])
+    return alerted
 
-        # Volume averages
-        df['Avg_Volume'] = df['Volume'].rolling(window=10).mean()
-        df = df.dropna()
-        if len(df) < 3:
-            continue
 
-        # Isolate the live market data (today and yesterday)
-        today = df.iloc[-2]
-        yesterday = df.iloc[-3]
+def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy()
+    df["EMA_10"] = df["Close"].ewm(span=10, adjust=False).mean()
+    df["EMA_20"] = df["Close"].ewm(span=20, adjust=False).mean()
 
-        # Skip low-priced stocks (high tick slippage)
-        if today['Close'] < 100:
-            continue
+    delta = df["Close"].diff()
+    gain = delta.where(delta > 0, 0).rolling(window=14).mean()
+    loss = (-delta.where(delta < 0, 0)).rolling(window=14).mean()
+    rs = gain / loss
+    df["RSI"] = 100 - (100 / (1 + rs))
 
-        # 3. Apply the Shields & Logic (Unchanged)
-        micro_trend = (today['High'] > yesterday['High']) and (today['Low'] > yesterday['Low'])
-        power_zone = 55 < today['RSI'] < 75
+    tr = pd.DataFrame({
+        "hl": df["High"] - df["Low"],
+        "hc": (df["High"] - df["Close"].shift()).abs(),
+        "lc": (df["Low"] - df["Close"].shift()).abs(),
+    }).max(axis=1)
+    df["ATR"] = tr.rolling(window=14).mean()
+    df["Avg_Volume"] = df["Volume"].rolling(window=10).mean()
+    return df.dropna()
 
-        # The Rupee Turnover Shield (Must be > 50 Cr)
-        daily_turnover = today['Volume'] * today['Close']
-        institutional_backing = daily_turnover > 25_000_000
 
-        # Engine 1: Standard Crossover (Crossed today, with 1.5x volume)
-        standard_crossover = (today['EMA_10'] > today['EMA_20']) and (yesterday['EMA_10'] <= yesterday['EMA_20'])
-        standard_vol = today['Volume'] > (today['Avg_Volume'] * 1.5)
+def run_scan_cycle(now_ist: datetime, already_alerted: set, send_heads_up: bool = True):
+    today_str = now_ist.strftime("%Y-%m-%d")
+    watchlist = []
 
-        # Engine 2: The Kiss (Anticipation within 1% spread, with 2x volume explosion)
-        ema_spread = ((today['EMA_10'] - today['EMA_20']) / today['EMA_20']) * 100
-        tension_building = -1.0 < ema_spread <= 0
-        anticipation_vol = today['Volume'] > (today['Avg_Volume'] * 2.0)
-        anticipation_crossover = tension_building and anticipation_vol
-
-        # Final Go/No-Go Decision
-        is_standard_buy = standard_crossover and standard_vol and micro_trend and power_zone and institutional_backing
-        is_anticipation_buy = anticipation_crossover and micro_trend and power_zone and institutional_backing
-
-        # 4. Trigger Alerts
-        if is_standard_buy or is_anticipation_buy:
-            if ticker in already_alerted:
-                print(f"⏭️ Skipping duplicate alert for {ticker} (already sent today)")
-                continue
-
-            entry_price = today['Close']
-            risk = max(today['ATR'] * 1.5, entry_price * 0.005)  # At least 0.5% buffer
-            stop_loss = entry_price - risk
-            target = entry_price + (risk * 2.0)
-
-            tag = "⚡ EARLY ANTICIPATION" if is_anticipation_buy else "📈 STANDARD CROSSOVER"
-
-            msg = (f"🚨 TARGET LOCKED: {ticker}\n"
-                   f"Setup: {tag}\n"
-                   f"Entry: ₹{entry_price:.2f}\n"
-                   f"Target: ₹{target:.2f}\n"
-                   f"Stop Loss: ₹{stop_loss:.2f}\n"
-                   f"Capital Flow: ₹{(daily_turnover/10000000):.2f} Cr")
-
-            print(msg)
-
-            if bot_token and chat_id:
-                requests.post(
-                    f"https://api.telegram.org/bot{bot_token}/sendMessage",
-                    json={"chat_id": chat_id, "text": msg}
-                )
-
-                # Save ticker to today's log so subsequent scans skip it
-                with open(LOG_FILE, "a") as f:
-                    f.write(f"{IST_TODAY}:{ticker}\n")
-                already_alerted.add(ticker)
-
-        else:
-            # 5. Track Near-Miss ("Coiling") Candidates
-            prev_spread = ((yesterday['EMA_10'] - yesterday['EMA_20']) / yesterday['EMA_20']) * 100
-            ema_rising = ema_spread > prev_spread
-            vol_ratio = today['Volume'] / today['Avg_Volume'] if today['Avg_Volume'] > 0 else 0
-
-            if (-1.0 <= ema_spread <= 0.5) and ema_rising and (45 <= today['RSI'] <= 75):
-                score = sum([
-                    -0.5 <= ema_spread <= 0.2,      # Tight EMA spread
-                    50 <= today['RSI'] <= 75,       # RSI warming up
-                    vol_ratio >= 1.0,               # Volume waking up
-                    micro_trend                     # Higher High & Low
-                ])
-                watchlist.append({
-                    "ticker": ticker.replace(".NS", ""),
-                    "price": today['Close'],
-                    "spread": ema_spread,
-                    "rsi": today['RSI'],
-                    "vol": vol_ratio,
-                    "score": score,
-                    "micro": micro_trend
-                })
-
-    except Exception:
-        # Silently skip stocks with Yahoo Finance API errors
-        pass
-
-# 6. Send Silent Top 8 Heads-Up Summary to Telegram
-if watchlist:
-    top_stocks = sorted(watchlist, key=lambda x: (-x['score'], abs(x['spread'])))[:8]
-    lines = ["👀 TOP CLOSEST TO SIGNAL (Heads-Up)\n"]
-    for i, s in enumerate(top_stocks, 1):
-        mt = "HH/HL" if s['micro'] else "Flat"
-        lines.append(
-            f"{i}. {s['ticker']} (₹{s['price']:.1f}) | {s['score']}/4\n"
-            f"   EMA: {s['spread']:+.2f}% | RSI: {s['rsi']:.1f} | Vol: {s['vol']:.2f}x | {mt}"
-        )
-    summary = "\n".join(lines)
-else:
-    summary = "😴 Radar Scan Done: 0 stocks coiling right now."
-
-print("\n" + summary)
-if bot_token and chat_id:
-    requests.post(
-        f"https://api.telegram.org/bot{bot_token}/sendMessage",
-        json={
-            "chat_id": chat_id,
-            "text": summary,
-            "disable_notification": True
-        }
+    print(f"[{now_ist.strftime('%H:%M:%S IST')}] Batch-scanning {len(fno_stocks)} F&O tickers (5m bars)...")
+    data = yf.download(
+        tickers=fno_stocks,
+        period="5d",
+        interval="5m",
+        group_by="ticker",
+        threads=True,
+        progress=False,
     )
 
-print("\n🏁 SCAN COMPLETE.")
+    for ticker in fno_stocks:
+        try:
+            df = data[ticker] if ticker in data.columns.get_level_values(0) else pd.DataFrame()
+            df = df.dropna(how="all")
+            if len(df) < 30:
+                continue
+
+            df = compute_indicators(df)
+            if len(df) < 3:
+                continue
+
+            # Use iloc[-2] to avoid an incomplete current bar
+            today = df.iloc[-2]
+            yesterday = df.iloc[-3]
+
+            # Ensure the closed bar actually belongs to today's IST session
+            bar_dt = today.name
+            if hasattr(bar_dt, "tzinfo") and bar_dt.tzinfo is not None:
+                bar_ist_str = bar_dt.tz_convert(IST).strftime("%Y-%m-%d")
+            else:
+                bar_ist_str = today_str
+            if bar_ist_str != today_str:
+                continue
+
+            if today["Close"] < 100 or pd.isna(today["Avg_Volume"]) or today["Avg_Volume"] <= 0:
+                continue
+
+            micro_trend = (today["High"] > yesterday["High"]) and (today["Low"] > yesterday["Low"])
+            power_zone = 55 < today["RSI"] < 75
+            turnover = today["Volume"] * today["Close"]
+            institutional_backing = turnover > 25_000_000
+
+            standard_crossover = (today["EMA_10"] > today["EMA_20"]) and (yesterday["EMA_10"] <= yesterday["EMA_20"])
+            standard_vol = today["Volume"] > (today["Avg_Volume"] * 1.5)
+
+            ema_spread = ((today["EMA_10"] - today["EMA_20"]) / today["EMA_20"]) * 100
+            tension_building = -1.0 < ema_spread <= 0
+            anticipation_vol = today["Volume"] > (today["Avg_Volume"] * 2.0)
+            anticipation_crossover = tension_building and anticipation_vol
+
+            is_standard_buy = standard_crossover and standard_vol and micro_trend and power_zone and institutional_backing
+            is_anticipation_buy = anticipation_crossover and micro_trend and power_zone and institutional_backing
+
+            vol_ratio = today["Volume"] / today["Avg_Volume"]
+
+            if is_standard_buy or is_anticipation_buy:
+                if ticker in already_alerted:
+                    continue
+
+                entry_price = float(today["Close"])
+                risk = max(float(today["ATR"]) * 1.5, entry_price * 0.005)
+                stop_loss = entry_price - risk
+                target = entry_price + (risk * 2.0)
+                setup_label = "EARLY_ANTICIPATION" if is_anticipation_buy else "STANDARD_CROSSOVER"
+                tag = "⚡ EARLY ANTICIPATION" if is_anticipation_buy else "📈 STANDARD CROSSOVER"
+
+                msg = (
+                    f"🚨 TARGET LOCKED: {ticker}\n"
+                    f"Setup: {tag}\n"
+                    f"Entry: ₹{entry_price:.2f}\n"
+                    f"Target: ₹{target:.2f}\n"
+                    f"Stop Loss: ₹{stop_loss:.2f}\n"
+                    f"Capital Flow: ₹{(turnover / 10_000_000):.2f} Cr"
+                )
+                print(msg)
+                send_telegram(msg, silent=False)
+
+                with open(ALERT_LOG_FILE, "a", encoding="utf-8") as f:
+                    f.write(f"{today_str}:{ticker}\n")
+                already_alerted.add(ticker)
+
+                append_csv({
+                    "timestamp_ist": now_ist.isoformat(),
+                    "bar_ts": str(bar_dt),
+                    "ticker": ticker,
+                    "setup": setup_label,
+                    "entry": round(entry_price, 2),
+                    "target": round(target, 2),
+                    "stop_loss": round(stop_loss, 2),
+                    "turnover_cr": round(turnover / 10_000_000, 2),
+                    "rsi": round(float(today["RSI"]), 2),
+                    "vol_ratio": round(float(vol_ratio), 2),
+                })
+            else:
+                prev_spread = ((yesterday["EMA_10"] - yesterday["EMA_20"]) / yesterday["EMA_20"]) * 100
+                ema_rising = ema_spread > prev_spread
+                if (-1.0 <= ema_spread <= 0.5) and ema_rising and (45 <= today["RSI"] <= 75):
+                    score = sum([
+                        -0.5 <= ema_spread <= 0.2,
+                        50 <= today["RSI"] <= 75,
+                        vol_ratio >= 1.0,
+                        micro_trend,
+                    ])
+                    watchlist.append({
+                        "ticker": ticker.replace(".NS", ""),
+                        "price": float(today["Close"]),
+                        "spread": float(ema_spread),
+                        "rsi": float(today["RSI"]),
+                        "vol": float(vol_ratio),
+                        "score": score,
+                        "micro": micro_trend,
+                    })
+        except Exception:
+            continue
+
+    if send_heads_up:
+        if watchlist:
+            top_stocks = sorted(watchlist, key=lambda x: (-x["score"], abs(x["spread"])))[:8]
+            lines = ["👀 TOP CLOSEST TO SIGNAL (Heads-Up)\n"]
+            for i, s in enumerate(top_stocks, 1):
+                mt = "HH/HL" if s["micro"] else "Flat"
+                lines.append(
+                    f"{i}. {s['ticker']} (₹{s['price']:.1f}) | {s['score']}/4\n"
+                    f"   EMA: {s['spread']:+.2f}% | RSI: {s['rsi']:.1f} | Vol: {s['vol']:.2f}x | {mt}"
+                )
+            summary = "\n".join(lines)
+        else:
+            summary = "😴 Radar Scan Done: 0 stocks coiling right now."
+
+        print("\n" + summary)
+        send_telegram(summary, silent=True)
+
+
+def run_loop(max_minutes: int = 185):
+    """
+    Runs every 1 minute for up to `max_minutes` (stays safely under GitHub Actions' 6h limit),
+    evaluating entry signals once per newly closed 5-minute bar after 09:30 IST.
+    """
+    deadline = time.monotonic() + max_minutes * 60
+    last_evaluated_bar_minute = None
+
+    while time.monotonic() < deadline:
+        tick_start = time.monotonic()
+        now_ist = datetime.now(IST)
+        today_str = now_ist.strftime("%Y-%m-%d")
+        already_alerted = load_already_alerted(today_str)
+
+        is_weekday = now_ist.weekday() < 5
+        in_session = NO_TRADE_START <= now_ist.time() <= MARKET_CLOSE
+        past_no_trade = now_ist.time() >= NO_TRADE_END
+
+        # Decisive 5-minute candle-close buy check (fires once per 5m mark after 09:30)
+        bar_key = f"{today_str} {now_ist.hour:02d}:{now_ist.minute:02d}"
+        if is_weekday and in_session and past_no_trade and (now_ist.minute % 5 == 0):
+            if bar_key != last_evaluated_bar_minute:
+                last_evaluated_bar_minute = bar_key
+                run_scan_cycle(now_ist, already_alerted, send_heads_up=True)
+
+        if now_ist.time() > MARKET_CLOSE:
+            break
+
+        elapsed = time.monotonic() - tick_start
+        time.sleep(max(1.0, 60.0 - elapsed))
+
+    print("🏁 SCAN LOOP COMPLETE.")
+
+
+if __name__ == "__main__":
+    run_loop(max_minutes=185)
