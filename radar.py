@@ -80,7 +80,7 @@ def send_telegram(text: str, silent: bool = False):
                 timeout=10,
             )
         except Exception as exc:
-            print(f"[WARN] Telegram send failed: {exc}")
+            print(f"[WARN] Telegram send failed: {exc}", flush=True)
 
 
 def append_csv(row: dict):
@@ -128,7 +128,7 @@ def update_live_watchlist(summary_text: str, today_str: str):
             if resp.get("ok") or "message is not modified" in resp.get("description", ""):
                 return
         except Exception as exc:
-            print(f"[WARN] Watchlist edit failed: {exc}")
+            print(f"[WARN] Watchlist edit failed: {exc}", flush=True)
 
     try:
         resp = requests.post(
@@ -144,7 +144,7 @@ def update_live_watchlist(summary_text: str, today_str: str):
             new_id = resp["result"]["message_id"]
             WATCHLIST_MSG_FILE.write_text(f"{today_str}:{new_id}", encoding="utf-8")
     except Exception as exc:
-        print(f"[WARN] Watchlist send failed: {exc}")
+        print(f"[WARN] Watchlist send failed: {exc}", flush=True)
 
 
 def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
@@ -172,7 +172,7 @@ def run_scan_cycle(now_ist: datetime, already_alerted: set, send_heads_up: bool 
     today_str = now_ist.strftime("%Y-%m-%d")
     watchlist = []
 
-    print(f"[{now_ist.strftime('%H:%M:%S IST')}] Batch-scanning {len(fno_stocks)} F&O tickers (5m bars)...")
+    print(f"[{now_ist.strftime('%H:%M:%S IST')}] Batch-scanning {len(fno_stocks)} F&O tickers (5m bars)...", flush=True)
     data = yf.download(
         tickers=fno_stocks,
         period="5d",
@@ -246,7 +246,7 @@ def run_scan_cycle(now_ist: datetime, already_alerted: set, send_heads_up: bool 
                     f"Stop Loss: ₹{stop_loss:.2f}\n"
                     f"Capital Flow: ₹{(turnover / 10_000_000):.2f} Cr"
                 )
-                print(msg)
+                print(msg, flush=True)
                 send_telegram(msg, silent=False)
 
                 with open(ALERT_LOG_FILE, "a", encoding="utf-8") as f:
@@ -287,19 +287,64 @@ def run_scan_cycle(now_ist: datetime, already_alerted: set, send_heads_up: bool 
         except Exception:
             continue
 
-        if send_heads_up:
-                 if watchlist:
-                  top_stocks = sorted(watchlist, key=lambda x: (-x["score"], abs(x["spread"])))[:8]
-                 lines = [f"👀 TOP CLOSEST TO SIGNAL ({now_ist.strftime('%H:%M IST')})\n"]
-                 for i, s in enumerate(top_stocks, 1):
-                  mt = "HH/HL" if s["micro"] else "Flat"
-                 lines.append(
+    if send_heads_up:
+        if watchlist:
+            top_stocks = sorted(watchlist, key=lambda x: (-x["score"], abs(x["spread"])))[:8]
+            lines = [f"👀 TOP CLOSEST TO SIGNAL ({now_ist.strftime('%H:%M IST')})\n"]
+            for i, s in enumerate(top_stocks, 1):
+                mt = "HH/HL" if s["micro"] else "Flat"
+                lines.append(
                     f"{i}. {s['ticker']} (₹{s['price']:.1f}) | {s['score']}/4\n"
                     f"   EMA: {s['spread']:+.2f}% | RSI: {s['rsi']:.1f} | Vol: {s['vol']:.2f}x | {mt}"
                 )
-                 summary = "\n".join(lines)
+            summary = "\n".join(lines)
         else:
             summary = f"😴 Radar Scan ({now_ist.strftime('%H:%M IST')}): 0 stocks coiling right now."
 
-        print("\n" + summary)
+        print("\n" + summary, flush=True)
         update_live_watchlist(summary, today_str)
+
+
+def run_loop(max_minutes: int = 185):
+    start_ts = time.time()
+    deadline_ts = start_ts + (max_minutes * 60)
+    now_ist = datetime.now(IST)
+    today_str = now_ist.strftime("%Y-%m-%d")
+
+    print(f"🚀 Quant Radar started at {now_ist.strftime('%Y-%m-%d %H:%M:%S IST')} (max {max_minutes}m)", flush=True)
+    already_alerted = load_already_alerted(today_str)
+    last_scanned_slot = None
+    initial_scan_done = False
+
+    while time.time() < deadline_ts:
+        now_ist = datetime.now(IST)
+        current_t = now_ist.time()
+
+        if current_t >= MARKET_CLOSE:
+            print(f"🔔 Market closed ({now_ist.strftime('%H:%M:%S IST')}). Ending session loop.", flush=True)
+            break
+
+        if NO_TRADE_START <= current_t < NO_TRADE_END:
+            print(f"⏳ Opening volatility filter ({now_ist.strftime('%H:%M:%S IST')}). Waiting until 09:30 IST...", flush=True)
+            time.sleep(15)
+            continue
+
+        if current_t < NO_TRADE_START:
+            print(f"⏳ Pre-market ({now_ist.strftime('%H:%M:%S IST')}). Waiting for 09:30 IST...", flush=True)
+            time.sleep(20)
+            continue
+
+        slot_key = now_ist.strftime("%Y-%m-%d %H:%M")
+        is_5m_boundary = (now_ist.minute % 5 == 0) and (now_ist.second >= 3)
+
+        if (not initial_scan_done) or (is_5m_boundary and slot_key != last_scanned_slot):
+            run_scan_cycle(now_ist, already_alerted, send_heads_up=True)
+            last_scanned_slot = slot_key
+            initial_scan_done = True
+
+        time.sleep(2)
+
+
+if __name__ == "__main__":
+    max_mins = int(os.environ.get("MAX_RUN_MINUTES", "185"))
+    run_loop(max_minutes=max_mins)
