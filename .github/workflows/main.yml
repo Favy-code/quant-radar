@@ -8,6 +8,10 @@ on:
     # Afternoon session: 12:25 PM IST (06:55 UTC), Mon-Fri
     - cron: '55 6 * * 1-5'
 
+concurrency:
+  group: radar-loop
+  cancel-in-progress: false
+
 permissions:
   contents: write
 
