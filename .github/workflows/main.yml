@@ -1,12 +1,12 @@
 name: Quant Radar Scanner
 
 on:
-  workflow_dispatch:
-  schedule:
-    # Morning session: 09:15 AM IST (03:45 UTC), Mon-Fri
-    - cron: '45 3 * * 1-5'
-    # Afternoon session: 12:25 PM IST (06:55 UTC), Mon-Fri
-    - cron: '55 6 * * 1-5'
+   workflow_dispatch:
+  # schedule:
+  #  # Morning session: 09:15 AM IST (03:45 UTC), Mon-Fri
+  #  - cron: '45 3 * * 1-5'
+  #  # Afternoon session: 12:25 PM IST (06:55 UTC), Mon-Fri
+  #  - cron: '55 6 * * 1-5'
 
 concurrency:
   group: radar-loop
