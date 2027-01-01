@@ -1,12 +1,7 @@
 name: Quant Radar Scanner
 
 on:
-   workflow_dispatch:
-  # schedule:
-  #  # Morning session: 09:15 AM IST (03:45 UTC), Mon-Fri
-  #  - cron: '45 3 * * 1-5'
-  #  # Afternoon session: 12:25 PM IST (06:55 UTC), Mon-Fri
-  #  - cron: '55 6 * * 1-5'
+  workflow_dispatch:   # triggered by cron-job.org at 9:00 and 12:00 IST
 
 concurrency:
   group: radar-loop
@@ -18,11 +13,13 @@ permissions:
 jobs:
   scan:
     runs-on: ubuntu-latest
-    env:
-      IST_DATE: ""
+    timeout-minutes: 230
     steps:
-      - name: Checkout code
+      - name: Checkout latest code and state
         uses: actions/checkout@v4
+        with:
+          # Without this, a queued run checks out the older commit from when it was triggered
+          ref: ${{ github.ref_name }}
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -32,33 +29,29 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Get current IST date
-        run: echo "IST_DATE=$(TZ='Asia/Kolkata' date +%Y-%m-%d)" >> $GITHUB_ENV
-
-      - name: Restore daily state and trade logs
-        uses: actions/cache@v4
-        with:
-          path: |
-            alerted_today.txt
-            watchlist_msg_id.txt
-            trades_log.csv
-          key: radar-state-${{ env.IST_DATE }}-${{ github.run_id }}
-          restore-keys: |
-            radar-state-${{ env.IST_DATE }}-
-
       - name: Run Radar Scanner
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          MAX_RUN_MINUTES: '200'
         run: python radar.py
 
-      - name: Commit updated logs and state files
+      - name: Save logs and state to the repo
+        if: always()
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add alerted_today.txt watchlist_msg_id.txt trades_log.csv || true
-          if ! git diff --staged --quiet; then
-            git commit -m "chore: update radar logs for ${{ env.IST_DATE }}"
-            git pull --rebase --autostash origin HEAD || true
-            git push
+
+          # Add one at a time: a single missing file would make a combined git add fail
+          for f in alerted_today.txt watchlist_msg_id.txt trades_log.csv; do
+            if [ -f "$f" ]; then git add -f "$f"; fi
+          done
+
+          if git diff --staged --quiet; then
+            echo "Nothing new to save"
+            exit 0
           fi
+
+          git commit -m "chore: update radar logs $(TZ=Asia/Kolkata date +%F)"
+          git pull --rebase --autostash origin "${{ github.ref_name }}"
+          git push origin "HEAD:${{ github.ref_name }}"

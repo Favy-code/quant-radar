@@ -1,9 +1,10 @@
 import csv
 import os
 import time
-from datetime import datetime, time as dt_time
+from datetime import datetime, time as dt_time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
+
 import pandas as pd
 import requests
 import yfinance as yf
@@ -11,6 +12,10 @@ import yfinance as yf
 IST = ZoneInfo("Asia/Kolkata")
 NO_TRADE_START = dt_time(9, 15)
 NO_TRADE_END = dt_time(9, 30)
+PAPER_LOG_START = dt_time(10, 0)
+PAPER_LOG_END = dt_time(15, 10)   # no paper entries too close to the 15:15 square-off
+BAR_LENGTH = timedelta(minutes=5)
+MAX_BAR_AGE = timedelta(minutes=15)  # ignore signals from stale data
 MARKET_CLOSE = dt_time(15, 30)
 
 bot_token = os.environ.get("TELEGRAM_BOT_TOKEN")
@@ -21,8 +26,16 @@ TRADES_CSV_FILE = Path("trades_log.csv")
 WATCHLIST_MSG_FILE = Path("watchlist_msg_id.txt")
 
 CSV_FIELDS = [
-    "timestamp_ist", "bar_ts", "ticker", "setup", "entry",
-    "target", "stop_loss", "turnover_cr", "rsi", "vol_ratio"
+    "timestamp_ist",
+    "bar_ts",
+    "ticker",
+    "setup",
+    "entry",
+    "target",
+    "stop_loss",
+    "turnover_cr",
+    "rsi",
+    "vol_ratio",
 ]
 
 # F&O Universe (185 liquid NSE tickers)
@@ -63,14 +76,14 @@ fno_stocks = [
     "PIDILITIND.NS", "PIIND.NS", "PNB.NS", "POLICYBZR.NS", "POLYCAB.NS",
     "POONAWALLA.NS", "POWERGRID.NS", "PRESTIGE.NS", "RAMCOCEM.NS", "RBLBANK.NS",
     "RECLTD.NS", "RELIANCE.NS", "SAIL.NS", "SBICARD.NS", "SBILIFE.NS",
-    "SBIN.NS", "SHREECEM.NS", "SHRIRAMFIN.NS", "SIEMENS.NS", "SJVN.NS"
+    "SBIN.NS", "SHREECEM.NS", "SHRIRAMFIN.NS", "SIEMENS.NS", "SJVN.NS",
 ]
 
 
 def send_telegram(text: str, silent: bool = False):
     if bot_token and chat_id:
         try:
-            requests.post(
+            resp = requests.post(
                 f"https://api.telegram.org/bot{bot_token}/sendMessage",
                 json={
                     "chat_id": chat_id,
@@ -79,8 +92,10 @@ def send_telegram(text: str, silent: bool = False):
                 },
                 timeout=10,
             )
+            if not resp.ok:
+                print(f"[WARN] Telegram rejected message: HTTP {resp.status_code}", flush=True)
         except Exception as exc:
-            print(f"[WARN] Telegram send failed: {exc}", flush=True)
+            print(f"[WARN] Telegram send failed: {type(exc).__name__}", flush=True)
 
 
 def append_csv(row: dict):
@@ -128,7 +143,7 @@ def update_live_watchlist(summary_text: str, today_str: str):
             if resp.get("ok") or "message is not modified" in resp.get("description", ""):
                 return
         except Exception as exc:
-            print(f"[WARN] Watchlist edit failed: {exc}", flush=True)
+            print(f"[WARN] Watchlist edit failed: {type(exc).__name__}", flush=True)
 
     try:
         resp = requests.post(
@@ -144,7 +159,7 @@ def update_live_watchlist(summary_text: str, today_str: str):
             new_id = resp["result"]["message_id"]
             WATCHLIST_MSG_FILE.write_text(f"{today_str}:{new_id}", encoding="utf-8")
     except Exception as exc:
-        print(f"[WARN] Watchlist send failed: {exc}", flush=True)
+        print(f"[WARN] Watchlist send failed: {type(exc).__name__}", flush=True)
 
 
 def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
@@ -168,9 +183,19 @@ def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
     return df.dropna()
 
 
+def completed_bars(df: pd.DataFrame, now_ist: datetime) -> pd.DataFrame:
+    """Return only candles that have fully closed, indexed in IST."""
+    if df.index.tz is None:
+        df = df.tz_localize(IST)
+    else:
+        df = df.tz_convert(IST)
+    return df[df.index + BAR_LENGTH <= now_ist]
+
+
 def run_scan_cycle(now_ist: datetime, already_alerted: set, send_heads_up: bool = True):
     today_str = now_ist.strftime("%Y-%m-%d")
     watchlist = []
+    fresh_count = 0
 
     print(f"[{now_ist.strftime('%H:%M:%S IST')}] Batch-scanning {len(fno_stocks)} F&O tickers (5m bars)...", flush=True)
     data = yf.download(
@@ -186,25 +211,26 @@ def run_scan_cycle(now_ist: datetime, already_alerted: set, send_heads_up: bool 
         try:
             df = data[ticker] if ticker in data.columns.get_level_values(0) else pd.DataFrame()
             df = df.dropna(how="all")
+            if df.empty:
+                continue
+
+            df = completed_bars(df, now_ist)
             if len(df) < 30:
                 continue
 
             df = compute_indicators(df)
-            if len(df) < 3:
+            if len(df) < 2:
                 continue
 
-            # Use iloc[-2] to avoid an incomplete current bar
-            today = df.iloc[-2]
-            yesterday = df.iloc[-3]
+            # Latest fully closed candle and the one before it
+            today = df.iloc[-1]
+            yesterday = df.iloc[-2]
 
-            # Ensure the closed bar belongs to today's IST session
             bar_dt = today.name
-            if hasattr(bar_dt, "tzinfo") and bar_dt.tzinfo is not None:
-                bar_ist_str = bar_dt.tz_convert(IST).strftime("%Y-%m-%d")
-            else:
-                bar_ist_str = today_str
-            if bar_ist_str != today_str:
+            bar_close = bar_dt + BAR_LENGTH
+            if bar_close.date() != now_ist.date() or now_ist - bar_close > MAX_BAR_AGE:
                 continue
+            fresh_count += 1
 
             if today["Close"] < 100 or pd.isna(today["Avg_Volume"]) or today["Avg_Volume"] <= 0:
                 continue
@@ -228,14 +254,16 @@ def run_scan_cycle(now_ist: datetime, already_alerted: set, send_heads_up: bool 
             vol_ratio = today["Volume"] / today["Avg_Volume"]
 
             if is_standard_buy or is_anticipation_buy:
-                if ticker in already_alerted:
-                    continue
-
                 entry_price = float(today["Close"])
                 risk = max(float(today["ATR"]) * 1.5, entry_price * 0.005)
                 stop_loss = entry_price - risk
                 target = entry_price + (risk * 2.0)
                 setup_label = "EARLY_ANTICIPATION" if is_anticipation_buy else "STANDARD_CROSSOVER"
+                alert_key = f"{ticker}:{setup_label}"
+                # A bare ticker is the old file format: treat it as already alerted
+                if alert_key in already_alerted or ticker in already_alerted:
+                    continue
+
                 tag = "⚡ EARLY ANTICIPATION" if is_anticipation_buy else "📈 STANDARD CROSSOVER"
 
                 msg = (
@@ -250,21 +278,23 @@ def run_scan_cycle(now_ist: datetime, already_alerted: set, send_heads_up: bool 
                 send_telegram(msg, silent=False)
 
                 with open(ALERT_LOG_FILE, "a", encoding="utf-8") as f:
-                    f.write(f"{today_str}:{ticker}\n")
-                already_alerted.add(ticker)
+                    f.write(f"{today_str}:{alert_key}\n")
+                already_alerted.add(alert_key)
 
-                append_csv({
-                    "timestamp_ist": now_ist.isoformat(),
-                    "bar_ts": str(bar_dt),
-                    "ticker": ticker,
-                    "setup": setup_label,
-                    "entry": round(entry_price, 2),
-                    "target": round(target, 2),
-                    "stop_loss": round(stop_loss, 2),
-                    "turnover_cr": round(turnover / 10_000_000, 2),
-                    "rsi": round(float(today["RSI"]), 2),
-                    "vol_ratio": round(float(vol_ratio), 2),
-                })
+                # Log only post-10:00 AM IST standard crossovers for paper-trade evaluation
+                if is_standard_buy and PAPER_LOG_START <= bar_close.time() <= PAPER_LOG_END:
+                    append_csv({
+                        "timestamp_ist": now_ist.isoformat(),
+                        "bar_ts": str(bar_dt),
+                        "ticker": ticker,
+                        "setup": setup_label,
+                        "entry": round(entry_price, 2),
+                        "target": round(target, 2),
+                        "stop_loss": round(stop_loss, 2),
+                        "turnover_cr": round(turnover / 10_000_000, 2),
+                        "rsi": round(float(today["RSI"]), 2),
+                        "vol_ratio": round(float(vol_ratio), 2),
+                    })
             else:
                 prev_spread = ((yesterday["EMA_10"] - yesterday["EMA_20"]) / yesterday["EMA_20"]) * 100
                 ema_rising = ema_spread > prev_spread
@@ -284,8 +314,10 @@ def run_scan_cycle(now_ist: datetime, already_alerted: set, send_heads_up: bool 
                         "score": score,
                         "micro": micro_trend,
                     })
-        except Exception:
-            continue
+        except Exception as exc:
+            print(f"[WARN] {ticker}: {exc}", flush=True)
+
+    print(f"Fresh candles for {fresh_count}/{len(fno_stocks)} tickers", flush=True)
 
     if send_heads_up:
         if watchlist:
@@ -330,7 +362,7 @@ def run_loop(max_minutes: int = 185):
             continue
 
         if current_t < NO_TRADE_START:
-            print(f"⏳ Pre-market ({now_ist.strftime('%H:%M:%S IST')}). Waiting for 09:30 IST...", flush=True)
+            print(f"⏳ Pre-market ({now_ist.strftime('%H:%M:%S IST')}). Waiting for 09:15 IST...", flush=True)
             time.sleep(20)
             continue
 
@@ -338,7 +370,10 @@ def run_loop(max_minutes: int = 185):
         is_5m_boundary = (now_ist.minute % 5 == 0) and (now_ist.second >= 3)
 
         if (not initial_scan_done) or (is_5m_boundary and slot_key != last_scanned_slot):
-            run_scan_cycle(now_ist, already_alerted, send_heads_up=True)
+            try:
+                run_scan_cycle(now_ist, already_alerted, send_heads_up=True)
+            except Exception as exc:
+                print(f"[WARN] Scan failed, retrying next candle: {exc}", flush=True)
             last_scanned_slot = slot_key
             initial_scan_done = True
 
